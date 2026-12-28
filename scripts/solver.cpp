@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -86,7 +87,7 @@ static inline u64 divmod_u256_small(u256& x, u64 d) {
     return (u64)rem;
 }
 
-static uint8_t ok4[10000];
+static uint8_t ok4_20k[20000];
 
 static void init_ok4() {
     for (int i = 0; i < 10000; ++i) {
@@ -100,13 +101,15 @@ static void init_ok4() {
             }
             x /= 10;
         }
-        ok4[i] = ok ? 1 : 0;
+        uint8_t v = ok ? 1 : 0;
+        ok4_20k[i] = v;
+        ok4_20k[i + 10000] = v;
     }
 }
 
 static inline bool digits_ok_u64(u64 x) {
     while (x > 0) {
-        if (!ok4[x % 10000]) return false;
+        if (!ok4_20k[x % 10000]) return false;
         x /= 10000;
     }
     return true;
@@ -163,7 +166,7 @@ static inline u128 double_to_u128(double d) {
     return ((u128)hi << 64) | lo;
 }
 
-// Fast exact integer square root floor for u256 -> u128 (exact for all x < 2^254).
+// Fast exact integer square root floor for u256 -> u128 (exact up to D <= 72).
 static inline u128 isqrt_floor_u256(u256 x) {
     if (x.hi == 0) {
         if (x.lo == 0) return 0;
@@ -172,9 +175,7 @@ static inline u128 isqrt_floor_u256(u256 x) {
         u256 sq = mul128(r, r);
         if (sq <= x) {
             u128 diff = (x - sq).lo;
-            if (diff > 0) {
-                r += double_to_u128(u128_to_double(diff) / (2.0 * dr));
-            }
+            if (diff > 0) r += double_to_u128(u128_to_double(diff) / (2.0 * dr));
         } else {
             u128 diff = (sq - x).lo;
             u128 corr = double_to_u128(u128_to_double(diff) / (2.0 * dr));
@@ -189,8 +190,7 @@ static inline u128 isqrt_floor_u256(u256 x) {
     double dr = std::sqrt(dx);
     u128 r = double_to_u128(dr);
 
-    // 1-2 residual Newton steps reach exact integer accuracy up to D <= 64 (k < 10^32).
-    for (int iter = 0; iter < 2; ++iter) {
+    for (int iter = 0; iter < 3; ++iter) {
         u256 sq = mul128(r, r);
         if (sq <= x) {
             u256 diff = x - sq;
@@ -225,41 +225,138 @@ static inline u128 isqrt_ceil_u256(u256 x) {
     return (mul128(r, r) == x) ? r : (r + 1);
 }
 
-// M = 15 suffix filter using exact quarter-period MOD_M = 2.5 * 10^14.
-// Each entry packs: (r << 16) | ((r^2 / 10^15) % 10000).
-static constexpr int M_DIGITS = 15;
-static constexpr u64 POW10_M = 1000000000000000ULL; // 10^15
-static constexpr u64 MOD_M = 250000000000000ULL;    // 2.5 * 10^14 (< 2^48)
-static constexpr int BUCKET_SHIFT = 30;
-static constexpr u32 NUM_BUCKETS = (u32)((MOD_M - 1) >> BUCKET_SHIFT) + 1; // 232,831
-static constexpr int MAX_D = 64;
+// ============================================================================
+// M = 17 suffix filter using exact quarter-period MOD_M = 2.5 * 10^16.
+//
+// Only 8 residues mod 2500 are valid (idx3 in 0..7).
+// Each residue r = 2500 * h + REM2500[idx3] (with h < 10^13 < 2^44) is packed:
+//   e = (h << 19) | (idx3 << 16) | c4
+// where c4 = (r^2 / 10^17) % 10000.
+// This preserves exact ascending order of r AND makes (r/2) % 10000 depend
+// solely on the 6-bit tag ((e >> 16) & 0x3F) = ((h & 7) << 3) | idx3!
+// ============================================================================
+static constexpr int M_DIGITS = 17;
+static constexpr u64 POW10_M = 100000000000000000ULL; // 10^17
+static constexpr u64 MOD_M = 25000000000000000ULL;    // 2.5 * 10^16
+static constexpr u64 MAX_H = 10000000000000ULL;       // MOD_M / 2500 = 10^13
+static constexpr int BUCKET_H_SHIFT = 24;
+static constexpr int BUCKET_KEY_SHIFT = 19 + BUCKET_H_SHIFT; // 43
+static constexpr u32 NUM_BUCKETS = (u32)((MAX_H - 1) >> BUCKET_H_SHIFT) + 1; // 596,047
+static constexpr int MAX_D = 70;
 static constexpr u128 KNOWN_K = 2236081408416666ULL;
 
+static u64 REM2500[8];
+static uint8_t REM_TO_IDX3[2500];
+static uint8_t REM_CEIL_IDX[2500];
+static uint16_t rh_lut[64]; // (r / 2) % 10000 for 6-bit tag ((h & 7) << 3) | idx3
+
 static std::vector<u256> pow10;
-static std::vector<u64> suffix_packed;
+static std::vector<u64> suffix_packed; // terminated by sentinel ~0ULL
 static std::vector<u32> bucket_start;
+static std::array<std::vector<u32>, 7> DELTAS; // DELTAS[B] = sorted {0,5,6}^B
 static std::mutex hit_mutex;
 
 struct LocalStats {
     uint64_t leaves = 0;
     uint64_t fast_checks = 0;
+    uint64_t stage2_checks = 0;
     uint64_t full_checks = 0;
     std::vector<u128> hits;
 };
 
-static void build_suffix_table() {
-    // Base m = 4, quarter-period P = 2500 (all valid k are even since k^2 == 6 mod 10).
+struct QState {
+    u128 q = ~u128(0);
+    u128 base = 0;
+    u64 q_mod1e12 = 0;
+    uint16_t q_rh[64];
+};
+
+static inline void init_q_state(QState& qs, u128 q) {
+    qs.q = q;
+    qs.base = q * MOD_M;
+    qs.q_mod1e12 = (u64)(q % 1000000000000ULL);
+    u32 qm = (u32)(qs.q_mod1e12 % 10000ULL);
+    for (int i = 0; i < 64; ++i) {
+        qs.q_rh[i] = (uint16_t)((qm * (u32)rh_lut[i]) % 10000U);
+    }
+}
+
+static inline void advance_q_state(QState& qs) {
+    ++qs.q;
+    qs.base += MOD_M;
+    if (++qs.q_mod1e12 == 1000000000000ULL) qs.q_mod1e12 = 0;
+    for (int i = 0; i < 64; ++i) {
+        uint16_t v = qs.q_rh[i] + rh_lut[i];
+        if (v >= 10000) v -= 10000;
+        qs.q_rh[i] = v;
+    }
+}
+
+static inline void set_q_state(QState& qs, u128 q) {
+    if (q == qs.q) return;
+    if (qs.q != ~u128(0) && q == qs.q + 1) {
+        advance_q_state(qs);
+    } else {
+        init_q_state(qs, q);
+    }
+}
+
+static inline u64 r_to_key_lo(u64 r) {
+    u64 h = r / 2500ULL;
+    u32 rem = (u32)(r - h * 2500ULL);
+    return ((h << 3) + (u64)REM_CEIL_IDX[rem]) << 16;
+}
+
+static void init_deltas() {
+    DELTAS[0] = {0};
+    for (int b = 1; b <= 6; ++b) {
+        DELTAS[b].reserve(DELTAS[b - 1].size() * 3);
+        for (u32 x : DELTAS[b - 1]) {
+            DELTAS[b].push_back(x * 10 + 0);
+            DELTAS[b].push_back(x * 10 + 5);
+            DELTAS[b].push_back(x * 10 + 6);
+        }
+    }
+}
+
+static void build_suffix_table(unsigned num_threads) {
+    // Base m = 4: find the 8 valid even residues mod 2500.
     std::vector<u64> res;
+    int cnt = 0;
     for (u64 r = 0; r < 2500; r += 2) {
         u64 sq = r * r;
         if ((sq % 10) == 6 && digits_ok_u64(sq % 10000)) {
             res.push_back(r);
+            REM2500[cnt] = r;
+            REM_TO_IDX3[r] = (uint8_t)cnt;
+            ++cnt;
+        }
+    }
+    if (cnt != 8) {
+        std::cerr << "Unexpected mod-2500 residue count: " << cnt << "\n";
+        std::exit(1);
+    }
+    for (u32 rem = 0; rem < 2500; ++rem) {
+        uint8_t idx = 8;
+        for (uint8_t i = 0; i < 8; ++i) {
+            if (REM2500[i] >= rem) {
+                idx = i;
+                break;
+            }
+        }
+        REM_CEIL_IDX[rem] = idx;
+    }
+    for (u32 h3 = 0; h3 < 8; ++h3) {
+        for (u32 idx3 = 0; idx3 < 8; ++idx3) {
+            u64 r_half = 1250ULL * h3 + (REM2500[idx3] >> 1);
+            rh_lut[(h3 << 3) | idx3] = (uint16_t)(r_half % 10000ULL);
         }
     }
 
+    // Exact lifting for m = 5 .. 13 (~151,600 residues, takes ~25ms).
     u64 P = 2500;
     u64 pow10_prev = 10000; // 10^4
-    for (int m = 5; m <= M_DIGITS; ++m) {
+    for (int m = 5; m <= 13; ++m) {
         std::vector<u64> nres;
         nres.reserve(res.size() * 3 + 16);
         for (u64 r : res) {
@@ -267,9 +364,7 @@ static void build_suffix_table() {
                 u64 c = r + t * P;
                 u128 sq = (u128)c * c;
                 u64 d = (u64)((sq / pow10_prev) % 10);
-                if (d == 0 || d == 5 || d == 6) {
-                    nres.push_back(c);
-                }
+                if (d == 0 || d == 5 || d == 6) nres.push_back(c);
             }
         }
         res.swap(nres);
@@ -277,116 +372,316 @@ static void build_suffix_table() {
         pow10_prev *= 10;
     }
 
-    suffix_packed.clear();
-    suffix_packed.reserve(res.size());
-    for (u64 r : res) {
-        u128 sq = (u128)r * r;
-        u64 c4 = (u64)((sq / POW10_M) % 10000ULL);
-        suffix_packed.push_back((r << 16) | c4);
-    }
-    std::sort(suffix_packed.begin(), suffix_packed.end());
+    // Parallel division-free lifting for m = 14 .. 17 (12.28M residues).
+    // For m >= 14, P >= 2.5e12 => P^2 >= 6.25e24, zero effect on digits 13..20!
+    unsigned workers = std::min<unsigned>(num_threads, (unsigned)std::max<size_t>(1, res.size() / 1024));
+    std::vector<std::vector<u64>> chunks(workers);
+    std::vector<std::thread> pool;
+    pool.reserve(workers);
 
-    bucket_start.assign(NUM_BUCKETS + 1, 0);
+    constexpr u64 P13 = 2500000000000ULL;      // 2.5 * 10^12
+    constexpr u64 P14 = 25000000000000ULL;     // 2.5 * 10^13
+    constexpr u64 P15 = 250000000000000ULL;    // 2.5 * 10^14
+    constexpr u64 P16 = 2500000000000000ULL;   // 2.5 * 10^15
+    constexpr u64 POW10_13 = 10000000000000ULL;
+
+    for (unsigned tid = 0; tid < workers; ++tid) {
+        size_t lo = (res.size() * tid) / workers;
+        size_t hi = (res.size() * (tid + 1)) / workers;
+        pool.emplace_back([&, tid, lo, hi]() {
+            auto& out = chunks[tid];
+            out.reserve((hi - lo) * 84);
+            for (size_t i = lo; i < hi; ++i) {
+                u64 r13 = res[i];
+                u64 idx3 = REM_TO_IDX3[r13 % 2500ULL];
+                u64 w13 = (u64)((((u128)r13 * r13) / POW10_13) % 100000000ULL);
+                u64 step13 = (r13 >> 1) % 100000000ULL;
+
+                u64 nw14 = w13;
+                for (u64 t14 = 0; t14 < 10; ++t14) {
+                    u64 d14 = nw14 % 10;
+                    if (d14 == 0 || d14 == 5 || d14 == 6) {
+                        u64 r14 = r13 + t14 * P13;
+                        u64 w14 = nw14 / 10;
+                        u64 step14 = (r14 >> 1) % 10000000ULL;
+
+                        u64 nw15 = w14;
+                        for (u64 t15 = 0; t15 < 10; ++t15) {
+                            u64 d15 = nw15 % 10;
+                            if (d15 == 0 || d15 == 5 || d15 == 6) {
+                                u64 r15 = r14 + t15 * P14;
+                                u64 w15 = nw15 / 10;
+                                u64 step15 = (r15 >> 1) % 1000000ULL;
+
+                                u64 nw16 = w15;
+                                for (u64 t16 = 0; t16 < 10; ++t16) {
+                                    u64 d16 = nw16 % 10;
+                                    if (d16 == 0 || d16 == 5 || d16 == 6) {
+                                        u64 r16 = r15 + t16 * P15;
+                                        u64 w16 = nw16 / 10;
+                                        u64 step16 = (r16 >> 1) % 100000ULL;
+
+                                        u64 nw17 = w16;
+                                        for (u64 t17 = 0; t17 < 10; ++t17) {
+                                            u64 d17 = nw17 % 10;
+                                            if (d17 == 0 || d17 == 5 || d17 == 6) {
+                                                u64 r17 = r16 + t17 * P16;
+                                                u64 c4 = nw17 / 10;
+                                                u64 h = r17 / 2500ULL;
+                                                out.push_back((h << 19) | (idx3 << 16) | c4);
+                                            }
+                                            nw17 += step16;
+                                            if (nw17 >= 100000ULL) nw17 -= 100000ULL;
+                                        }
+                                    }
+                                    nw16 += step15;
+                                    if (nw16 >= 1000000ULL) nw16 -= 1000000ULL;
+                                }
+                            }
+                            nw15 += step14;
+                            if (nw15 >= 10000000ULL) nw15 -= 10000000ULL;
+                        }
+                    }
+                    nw14 += step13;
+                    if (nw14 >= 100000000ULL) nw14 -= 100000000ULL;
+                }
+            }
+            std::sort(out.begin(), out.end());
+        });
+    }
+    for (auto& th : pool) th.join();
+
+    size_t total = 0;
+    for (const auto& c : chunks) total += c.size();
+    suffix_packed.clear();
+    suffix_packed.reserve(total + 1);
+
+    // K-way merge of sorted chunks.
+    if (workers == 1) {
+        suffix_packed.swap(chunks[0]);
+    } else {
+        // Pairwise merge into suffix_packed.
+        while (chunks.size() > 1) {
+            std::vector<std::vector<u64>> next_chunks;
+            next_chunks.reserve((chunks.size() + 1) / 2);
+            for (size_t i = 0; i < chunks.size(); i += 2) {
+                if (i + 1 < chunks.size()) {
+                    std::vector<u64> merged;
+                    merged.resize(chunks[i].size() + chunks[i + 1].size());
+                    std::merge(chunks[i].begin(), chunks[i].end(),
+                               chunks[i + 1].begin(), chunks[i + 1].end(),
+                               merged.begin());
+                    chunks[i].clear();
+                    chunks[i].shrink_to_fit();
+                    chunks[i + 1].clear();
+                    chunks[i + 1].shrink_to_fit();
+                    next_chunks.push_back(std::move(merged));
+                } else {
+                    next_chunks.push_back(std::move(chunks[i]));
+                }
+            }
+            chunks.swap(next_chunks);
+        }
+        suffix_packed.swap(chunks[0]);
+    }
+
+    size_t real_size = suffix_packed.size();
+    suffix_packed.push_back(~0ULL); // sentinel
+
+    bucket_start.assign(NUM_BUCKETS + 2, (u32)real_size);
     size_t pos = 0;
     for (u32 b = 0; b < NUM_BUCKETS; ++b) {
-        u64 threshold = (u64)b << (BUCKET_SHIFT + 16);
-        while (pos < suffix_packed.size() && suffix_packed[pos] < threshold) ++pos;
+        u64 threshold = (u64)b << BUCKET_KEY_SHIFT;
+        while (pos < real_size && suffix_packed[pos] < threshold) ++pos;
         bucket_start[b] = (u32)pos;
     }
-    bucket_start[NUM_BUCKETS] = (u32)suffix_packed.size();
 }
 
-static inline void scan_residue_window(
-    u128 q, u32 idx, u64 key_max, int D, bool print_hits, LocalStats& st
+static __attribute__((noinline)) void verify_candidate(
+    const QState& qs, u64 e, int D, bool print_hits, LocalStats& st
 ) {
-    const u64* res_ptr = suffix_packed.data();
-    const u32 total_res = (u32)suffix_packed.size();
-    const u64 q_mod10000 = (u64)(q % 10000);
-    const u128 base = q * MOD_M;
+    ++st.stage2_checks;
+    u64 h = e >> 19;
+    u64 r = h * 2500ULL + REM2500[(e >> 16) & 7];
 
-    for (; idx < total_res; ++idx) {
-        u64 e = res_ptr[idx];
-        if (e > key_max) break;
-        ++st.fast_checks;
+    // Stage 2: check digits 21..28 of k^2 without full u256 division.
+    // Since (q*P)^2 = 625*q^2*10^30, digits 17..28 equal:
+    //   (floor(r^2 / 10^17) + (q % 10^12) * ((r/2) % 10^12)) % 10^12.
+    u64 r2_hi = (u64)(((u128)r * r) / POW10_M);
+    u128 mid = (u128)r2_hi + (u128)qs.q_mod1e12 * ((r >> 1) % 1000000000000ULL);
+    u64 d8 = (u64)((mid % 1000000000000ULL) / 10000ULL);
+    if (!ok4_20k[d8 % 10000ULL] || !ok4_20k[d8 / 10000ULL]) return;
 
-        // Digits 15..18 of k^2 equal (c4 + q * (r / 2)) mod 10000.
-        u64 v = (e & 0xFFFFULL) + q_mod10000 * (e >> 17);
-        if (!ok4[v % 10000]) continue;
-
-        ++st.full_checks;
-        u128 k = base + (e >> 16);
-        u256 sq = mul128(k, k);
-        if (digits_ok_u256(sq)) {
-            st.hits.push_back(k);
-            if (print_hits) {
-                std::lock_guard<std::mutex> lock(hit_mutex);
-                std::cout << "!!! HIT D=" << D << " k=" << to_str_u128(k)
-                          << " k^2=" << to_str_u256(sq) << " !!!" << std::endl;
-            }
+    ++st.full_checks;
+    u128 k = qs.base + r;
+    u256 sq = mul128(k, k);
+    if (digits_ok_u256(sq)) {
+        st.hits.push_back(k);
+        if (print_hits) {
+            std::lock_guard<std::mutex> lock(hit_mutex);
+            std::cout << "!!! HIT D=" << D << " k=" << to_str_u128(k)
+                      << " k^2=" << to_str_u256(sq) << " !!!" << std::endl;
         }
     }
 }
 
-static inline void check_range_with_suffixes(
-    u128 k_lo, u128 k_hi, int D, bool print_hits, LocalStats& st
+// Scan [r_lo, r_hi] within qs.q, advancing monotonic cursor idx.
+static inline void scan_segment_cursor(
+    const QState& qs, u64 r_lo, u64 r_hi, u32& idx, int D, bool print_hits, LocalStats& st
+) {
+    const u64* __restrict__ res_ptr = suffix_packed.data();
+    const uint16_t* __restrict__ q_rh = qs.q_rh;
+
+    u64 key_lo = r_to_key_lo(r_lo);
+    u64 key_end = r_to_key_lo(r_hi + 1);
+
+    u32 b = (u32)(key_lo >> BUCKET_KEY_SHIFT);
+    u32 b_start = bucket_start[b];
+    if (b_start > idx) idx = b_start;
+    while (res_ptr[idx] < key_lo) ++idx;
+
+    u32 i = idx;
+    for (;; ++i) {
+        u64 e = res_ptr[i];
+        if (e >= key_end) break;
+        ++st.fast_checks;
+        u32 v = (u32)(e & 0xFFFFULL) + (u32)q_rh[(e >> 16) & 0x3F];
+        if (__builtin_expect(ok4_20k[v], 0)) {
+            verify_candidate(qs, e, D, print_hits, st);
+        }
+    }
+    idx = i;
+}
+
+static inline void check_exact_range(
+    u128 k_lo, u128 k_hi, int D, bool print_hits, QState& qs, LocalStats& st
 ) {
     u128 q_start = k_lo / MOD_M;
-    u64 r_min = (u64)(k_lo - q_start * MOD_M);
-    u128 width = k_hi - k_lo;
-
-    auto find_idx = [](u64 r) -> u32 {
-        u32 b = (u32)(r >> BUCKET_SHIFT);
-        u32 idx = bucket_start[b];
-        u32 bend = bucket_start[b + 1];
-        u64 key = r << 16;
-        const u64* ptr = suffix_packed.data();
-        while (idx < bend && ptr[idx] < key) ++idx;
-        return idx;
-    };
-
-    if (width < (u128)(MOD_M - r_min)) {
-        // Common path: entire leaf lies inside one MOD_M block.
-        u64 r_max = r_min + (u64)width;
-        u32 idx = find_idx(r_min);
-        scan_residue_window(q_start, idx, (r_max << 16) | 0xFFFFULL, D, print_hits, st);
-        return;
-    }
-
     u128 q_end = k_hi / MOD_M;
     for (u128 q = q_start; q <= q_end; ++q) {
-        u32 idx = (q == q_start) ? find_idx(r_min) : 0;
-        u64 key_max = ~0ULL;
-        if (q == q_end) {
-            u64 r_max = (u64)(k_hi - q * MOD_M);
-            key_max = (r_max << 16) | 0xFFFFULL;
-        }
-        scan_residue_window(q, idx, key_max, D, print_hits, st);
+        set_q_state(qs, q);
+        u64 r_lo = (q == q_start) ? (u64)(k_lo - qs.base) : 0ULL;
+        u64 r_hi = (q == q_end) ? (u64)(k_hi - qs.base) : (MOD_M - 1);
+        u32 idx = 0;
+        scan_segment_cursor(qs, r_lo, r_hi, idx, D, print_hits, st);
     }
 }
 
-static void dfs_to_depth(
-    u128 prefix, int depth, int target_depth, int D, bool print_hits, LocalStats& st
+static void dfs_exact_leaves(
+    u128 prefix, int depth, int target_depth, int D, bool print_hits, QState& qs, LocalStats& st
 ) {
     if (depth == target_depth) {
         ++st.leaves;
         const u256& pow_rem = pow10[D - depth];
         u256 lo = mul_u256_u128(pow_rem, prefix);
         u256 hi = (lo + pow_rem) - u256(1);
-
         u128 k_lo = isqrt_ceil_u256(lo);
         u128 k_hi = isqrt_floor_u256(hi);
         if (k_lo <= k_hi) {
-            check_range_with_suffixes(k_lo, k_hi, D, print_hits, st);
+            check_exact_range(k_lo, k_hi, D, print_hits, qs, st);
         }
         return;
     }
-
     u128 base = prefix * 10;
-    if (depth + 1 < D) {
-        dfs_to_depth(base, depth + 1, target_depth, D, print_hits, st);
+    if (depth + 1 < D) dfs_exact_leaves(base, depth + 1, target_depth, D, print_hits, qs, st);
+    dfs_exact_leaves(base + 5, depth + 1, target_depth, D, print_hits, qs, st);
+    dfs_exact_leaves(base + 6, depth + 1, target_depth, D, print_hits, qs, st);
+}
+
+// Concavity-bounded block stepper for 3^B leaves at once (exact superset guarantee).
+template <int B>
+static void process_block(
+    u128 prefix, int block_depth, int D, bool print_hits, QState& qs, LocalStats& st
+) {
+    static constexpr u64 MB = (B == 1) ? 10ULL :
+                              (B == 2) ? 100ULL :
+                              (B == 3) ? 1000ULL :
+                              (B == 4) ? 10000ULL :
+                              (B == 5) ? 100000ULL : 1000000ULL;
+
+    const u256& L = pow10[D - block_depth];
+    u256 X0 = mul_u256_u128(L, prefix);
+    u256 X1 = X0 + L;
+
+    u128 K0 = isqrt_floor_u256(X0);
+    u128 K1 = isqrt_floor_u256(X1);
+    u128 W_lo128 = K1 - K0;
+
+    // Exact tangent upper slope W_hi satisfying 2 * K0 * W_hi >= L.
+    double dL = u128_to_double(L.hi) * TWO128 + u128_to_double(L.lo);
+    double dK0 = u128_to_double(K0);
+    u128 W_hi128 = double_to_u128(dL / (2.0 * dK0));
+    W_hi128 += (W_hi128 >> 48) + 4;
+    while (mul128(K0 << 1, W_hi128) < L) W_hi128 += (W_hi128 >> 48) + 1;
+
+    // Guard 64-bit arithmetic (never trips for D <= 70 with our B schedule).
+    if (W_hi128 > 1000000000000000000ULL) {
+        dfs_exact_leaves(prefix, block_depth, block_depth + B, D, print_hits, qs, st);
+        return;
     }
-    dfs_to_depth(base + 5, depth + 1, target_depth, D, print_hits, st);
-    dfs_to_depth(base + 6, depth + 1, target_depth, D, print_hits, st);
+
+    u64 W_lo = (u64)W_lo128;
+    u64 W_hi = (u64)W_hi128;
+    u64 q_lo = W_lo / MB, r_lo_w = W_lo - q_lo * MB;
+    u64 q_hi = W_hi / MB, r_hi_w = W_hi - q_hi * MB;
+
+    u128 q0 = K0 / MOD_M;
+    u64 r0 = (u64)(K0 - q0 * MOD_M);
+    set_q_state(qs, q0);
+    u64 q_offset = 0;
+    u32 idx = 0;
+
+    const auto& deltas = DELTAS[B];
+    st.leaves += deltas.size();
+
+    for (u32 d : deltas) {
+        u64 off_lo = (u64)d * q_lo + ((u64)d * r_lo_w) / MB;
+        u64 d1 = (u64)d + 1;
+        u64 off_hi = d1 * q_hi + (d1 * r_hi_w + (MB - 1)) / MB;
+
+        u64 rel_lo = r0 + off_lo;
+        u64 rel_hi = r0 + off_hi;
+
+        while (rel_lo >= q_offset + MOD_M) {
+            q_offset += MOD_M;
+            advance_q_state(qs);
+            idx = 0;
+        }
+
+        u64 seg_lo = rel_lo - q_offset;
+        u64 seg_hi = rel_hi - q_offset;
+
+        if (__builtin_expect(seg_hi < MOD_M, 1)) {
+            scan_segment_cursor(qs, seg_lo, seg_hi, idx, D, print_hits, st);
+        } else {
+            // Leaf crosses one or more MOD_M boundaries.
+            scan_segment_cursor(qs, seg_lo, MOD_M - 1, idx, D, print_hits, st);
+            QState tmp = qs;
+            u64 rem = seg_hi - MOD_M;
+            while (true) {
+                advance_q_state(tmp);
+                u32 tmp_idx = 0;
+                u64 sub_hi = (rem < MOD_M) ? rem : (MOD_M - 1);
+                scan_segment_cursor(tmp, 0, sub_hi, tmp_idx, D, print_hits, st);
+                if (rem < MOD_M) break;
+                rem -= MOD_M;
+            }
+        }
+    }
+}
+
+template <int B>
+static void dfs_to_blocks(
+    u128 prefix, int depth, int block_depth, int D, bool print_hits, QState& qs, LocalStats& st
+) {
+    if (depth == block_depth) {
+        process_block<B>(prefix, block_depth, D, print_hits, qs, st);
+        return;
+    }
+    u128 base = prefix * 10;
+    dfs_to_blocks<B>(base, depth + 1, block_depth, D, print_hits, qs, st);
+    dfs_to_blocks<B>(base + 5, depth + 1, block_depth, D, print_hits, qs, st);
+    dfs_to_blocks<B>(base + 6, depth + 1, block_depth, D, print_hits, qs, st);
 }
 
 static void collect_tasks(u128 prefix, int depth, int split_depth, int D, std::vector<u128>& out) {
@@ -401,60 +696,79 @@ static void collect_tasks(u128 prefix, int depth, int split_depth, int D, std::v
 }
 
 static LocalStats search_D(int D, unsigned num_threads, bool print_hits) {
-    // Balances ~50ns leaf setup against ~4ns/candidate fast filter (~11-35 candidates/leaf).
-    int target_depth = std::clamp((D - 19) / 2, 1, D);
-    int split_depth = std::min(target_depth, 6);
+    int target_depth = std::clamp((D - 20) / 2, 1, D);
+
+    // Choose block size B so curvature error E2 <= ~5e4 (negligible vs 2e9 residue spacing).
+    int min_d0 = std::max(6, (D + 3) / 4 - 2);
+    int B = (target_depth < D) ? std::clamp(target_depth - min_d0, 0, 6) : 0;
+    int block_depth = target_depth - B;
+    int split_depth = std::min(block_depth, 6);
 
     std::vector<u128> tasks;
     tasks.reserve(512);
     collect_tasks(5, 1, split_depth, D, tasks);
     collect_tasks(6, 1, split_depth, D, tasks);
 
-    unsigned workers = std::min<unsigned>(num_threads, (unsigned)tasks.size());
-    if (workers <= 1) {
-        LocalStats st;
-        for (u128 p : tasks) {
-            dfs_to_depth(p, split_depth, target_depth, D, print_hits, st);
+    auto run_task = [&](u128 p, QState& qs, LocalStats& st) {
+        switch (B) {
+            case 0: dfs_exact_leaves(p, split_depth, target_depth, D, print_hits, qs, st); break;
+            case 1: dfs_to_blocks<1>(p, split_depth, block_depth, D, print_hits, qs, st); break;
+            case 2: dfs_to_blocks<2>(p, split_depth, block_depth, D, print_hits, qs, st); break;
+            case 3: dfs_to_blocks<3>(p, split_depth, block_depth, D, print_hits, qs, st); break;
+            case 4: dfs_to_blocks<4>(p, split_depth, block_depth, D, print_hits, qs, st); break;
+            case 5: dfs_to_blocks<5>(p, split_depth, block_depth, D, print_hits, qs, st); break;
+            case 6: dfs_to_blocks<6>(p, split_depth, block_depth, D, print_hits, qs, st); break;
         }
-        return st;
-    }
+    };
 
-    std::atomic<size_t> next_idx{0};
-    std::vector<LocalStats> thread_stats(workers);
-    std::vector<std::thread> pool;
-    pool.reserve(workers);
-
-    for (unsigned t = 0; t < workers; ++t) {
-        pool.emplace_back([&, t]() {
-            LocalStats& st = thread_stats[t];
-            while (true) {
-                size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                if (i >= tasks.size()) break;
-                dfs_to_depth(tasks[i], split_depth, target_depth, D, print_hits, st);
-            }
-        });
-    }
-    for (auto& th : pool) th.join();
-
+    unsigned workers = std::min<unsigned>(num_threads, (unsigned)tasks.size());
     LocalStats total;
-    for (const auto& st : thread_stats) {
-        total.leaves += st.leaves;
-        total.fast_checks += st.fast_checks;
-        total.full_checks += st.full_checks;
-        total.hits.insert(total.hits.end(), st.hits.begin(), st.hits.end());
+
+    if (workers <= 1) {
+        QState qs;
+        for (u128 p : tasks) run_task(p, qs, total);
+    } else {
+        std::atomic<size_t> next_idx{0};
+        std::vector<LocalStats> thread_stats(workers);
+        std::vector<std::thread> pool;
+        pool.reserve(workers);
+
+        for (unsigned t = 0; t < workers; ++t) {
+            pool.emplace_back([&, t]() {
+                QState qs;
+                LocalStats& st = thread_stats[t];
+                while (true) {
+                    size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= tasks.size()) break;
+                    run_task(tasks[i], qs, st);
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+
+        for (const auto& st : thread_stats) {
+            total.leaves += st.leaves;
+            total.fast_checks += st.fast_checks;
+            total.stage2_checks += st.stage2_checks;
+            total.full_checks += st.full_checks;
+            total.hits.insert(total.hits.end(), st.hits.begin(), st.hits.end());
+        }
+    }
+
+    if (total.hits.size() > 1) {
+        std::sort(total.hits.begin(), total.hits.end());
+        total.hits.erase(std::unique(total.hits.begin(), total.hits.end()), total.hits.end());
     }
     return total;
 }
 
 static bool run_self_tests(unsigned num_threads) {
-    // 0 and 1 handled separately since 1^2 - 1 = 0 is a perfect square.
+    // 1. Verify isqrt exactness up to k ~ 3.16e34 (D = 70).
     if (isqrt_floor_u256(u256(0)) != 0 || isqrt_ceil_u256(u256(0)) != 0 ||
         isqrt_floor_u256(u256(1)) != 1 || isqrt_ceil_u256(u256(1)) != 1) {
         std::cerr << "isqrt failed on 0 or 1\n";
         return false;
     }
-
-    // 1. Verify isqrt exactness around exact squares across the full range up to k ~ 10^31.
     const u128 test_roots[] = {
         2, 3, 999999999ULL,
         1000000000000000000ULL,
@@ -462,8 +776,10 @@ static bool run_self_tests(unsigned num_threads) {
         ((u128)1 << 64) - 1,
         ((u128)1 << 64),
         ((u128)1 << 64) + 1,
-        (u128)1000000000000000ULL * 100000000000ULL,     // 10^26
-        (u128)3162277660168379ULL * 1000000000000000ULL  // ~3.16e30
+        (u128)1000000000000000ULL * 100000000000ULL,          // 10^26
+        (u128)3162277660168379ULL * 1000000000000000ULL,      // ~3.16e30
+        (u128)10000000000000000ULL * 10000000000000000ULL,    // 10^32
+        (u128)31622776601683793ULL * 1000000000000000000ULL   // ~3.16e34
     };
     for (u128 r : test_roots) {
         u256 sq = mul128(r, r);
@@ -475,7 +791,84 @@ static bool run_self_tests(unsigned num_threads) {
         }
     }
 
-    // 2. Verify full D=1..37 search finds exclusively the known term 2236081408416666.
+    // 2. Verify M=17 packed suffix entries and Stage-1/Stage-2 modular identities for large q.
+    size_t real_size = suffix_packed.size() - 1;
+    size_t step = std::max<size_t>(1, real_size / 2000);
+    QState qs;
+    u128 test_q = 123456789012345ULL;
+    for (size_t i = 0; i < real_size; i += step) {
+        u64 e = suffix_packed[i];
+        u64 h = e >> 19;
+        u32 idx3 = (u32)((e >> 16) & 7);
+        u64 c4 = e & 0xFFFFULL;
+        u64 r = h * 2500ULL + REM2500[idx3];
+
+        u128 r2 = (u128)r * r;
+        if ((r2 % 10) != 6 || !digits_ok_u128(r2 % POW10_M) || ((r2 / POW10_M) % 10000ULL) != c4) {
+            std::cerr << "suffix entry mismatch at i=" << i << "\n";
+            return false;
+        }
+
+        // Test Stage 1 + Stage 2 formulas against exact u256 square.
+        test_q += 987654321ULL;
+        init_q_state(qs, test_q);
+        u128 k = qs.base + r;
+        u256 sq = mul128(k, k);
+        divmod_u256_small(sq, POW10_M); // sq = floor(k^2 / 10^17)
+        u64 exact_d12 = divmod_u256_small(sq, 1000000000000ULL);
+        u64 exact_c4 = exact_d12 % 10000ULL;
+        u64 exact_d8 = exact_d12 / 10000ULL;
+
+        u32 fast_v = (u32)(e & 0xFFFFULL) + (u32)qs.q_rh[(e >> 16) & 0x3F];
+        if ((fast_v % 10000U) != exact_c4) {
+            std::cerr << "Stage-1 identity mismatch at i=" << i << "\n";
+            return false;
+        }
+        u64 r2_hi = (u64)(r2 / POW10_M);
+        u128 mid = (u128)r2_hi + (u128)qs.q_mod1e12 * ((r >> 1) % 1000000000000ULL);
+        u64 stage2_d8 = (u64)((mid % 1000000000000ULL) / 10000ULL);
+        if (stage2_d8 != exact_d8) {
+            std::cerr << "Stage-2 identity mismatch at i=" << i << "\n";
+            return false;
+        }
+    }
+
+    // 3. Verify concavity block bounds are exact supersets of exact isqrt intervals.
+    for (int D : {44, 52, 60, 66}) {
+        int B = 5;
+        int d0 = std::max(6, D / 4);
+        u64 MB = 100000ULL;
+        const u256& L = pow10[D - d0];
+        const u256& S = pow10[D - d0 - B];
+        u128 p = 5;
+        for (int j = 1; j < d0; ++j) p = p * 10 + ((j & 1) ? 6 : 5);
+        u256 X0 = mul_u256_u128(L, p);
+        u256 X1 = X0 + L;
+        u128 K0 = isqrt_floor_u256(X0);
+        u128 K1 = isqrt_floor_u256(X1);
+        u64 W_lo = (u64)(K1 - K0);
+        double dL = u128_to_double(L.hi) * TWO128 + u128_to_double(L.lo);
+        u128 W_hi128 = double_to_u128(dL / (2.0 * u128_to_double(K0)));
+        W_hi128 += (W_hi128 >> 48) + 4;
+        while (mul128(K0 << 1, W_hi128) < L) W_hi128 += (W_hi128 >> 48) + 1;
+        u64 W_hi = (u64)W_hi128;
+        u64 q_lo = W_lo / MB, r_lo_w = W_lo - q_lo * MB;
+        u64 q_hi = W_hi / MB, r_hi_w = W_hi - q_hi * MB;
+
+        for (u32 d : DELTAS[B]) {
+            u128 approx_lo = K0 + (u64)d * q_lo + ((u64)d * r_lo_w) / MB;
+            u64 d1 = (u64)d + 1;
+            u128 approx_hi = K0 + d1 * q_hi + (d1 * r_hi_w + (MB - 1)) / MB;
+            u256 xlo = X0 + mul_u256_small(S, d);
+            u256 xhi = (xlo + S) - u256(1);
+            if (approx_lo > isqrt_ceil_u256(xlo) || approx_hi < isqrt_floor_u256(xhi)) {
+                std::cerr << "Concavity bound failed for D=" << D << " d=" << d << "\n";
+                return false;
+            }
+        }
+    }
+
+    // 4. Verify full D=1..37 search finds exclusively the known term 2236081408416666.
     std::vector<u128> found;
     for (int D = 1; D <= 37; ++D) {
         LocalStats st = search_D(D, num_threads, false);
@@ -497,6 +890,7 @@ int main(int argc, char** argv) {
 
     auto t0 = std::chrono::steady_clock::now();
     init_ok4();
+    init_deltas();
 
     pow10.assign(MAX_D + 2, u256(0, 1));
     for (int i = 1; i <= MAX_D + 1; ++i) {
@@ -504,12 +898,12 @@ int main(int argc, char** argv) {
     }
 
     unsigned num_threads = std::max(1u, std::thread::hardware_concurrency());
-    build_suffix_table();
+    build_suffix_table(num_threads);
 
     auto t1 = std::chrono::steady_clock::now();
     std::cout << "Threads=" << num_threads
               << " | Built M=" << M_DIGITS << " table (mod " << MOD_M << "): "
-              << suffix_packed.size() << " residues in "
+              << (suffix_packed.size() - 1) << " residues in "
               << std::fixed << std::setprecision(3)
               << std::chrono::duration<double>(t1 - t0).count() << "s\n";
 
@@ -518,11 +912,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto t2 = std::chrono::steady_clock::now();
-    std::cout << "Self-test PASSED (isqrt exact + D=1..37 found k="
-              << to_str_u128(KNOWN_K) << ") in "
+    std::cout << "Self-test PASSED (isqrt + M=17 + Stage1/2 + concavity + D=1..37) in "
               << std::chrono::duration<double>(t2 - t1).count() << "s\n";
 
-    double prev_d_time = 0.0;
     int max_completed_D = 37;
 
     for (int D = 38; D <= MAX_D; ++D) {
@@ -538,22 +930,20 @@ int main(int argc, char** argv) {
                   << " (k<" << (D % 2 == 0 ? "1.00e" : "3.16e") << (D / 2) << ")"
                   << " leaves=" << st.leaves
                   << " fast=" << st.fast_checks
+                  << " s2=" << st.stage2_checks
                   << " full=" << st.full_checks
                   << " dt=" << std::setprecision(3) << d_time << "s"
                   << " elapsed=" << elapsed << "s" << std::endl;
 
         if (elapsed >= time_limit) break;
 
-        // Predict next D duration so we don't badly overshoot the time budget.
-        double est_next = d_time * ((D + 1) % 2 == 0 ? 2.6 : 1.4);
-        if (D >= 46 && elapsed + est_next > time_limit * 1.15) {
+        double est_next = d_time * 1.9;
+        if (D >= 52 && elapsed + est_next > time_limit * 1.15) {
             std::cout << "Stopping before D=" << (D + 1)
                       << " (estimated ~" << std::setprecision(1) << est_next
                       << "s, would exceed " << time_limit << "s budget).\n";
             break;
         }
-        prev_d_time = d_time;
-        (void)prev_d_time;
     }
 
     std::cout << "\nCompleted exhaustive check through D=" << max_completed_D
