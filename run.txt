@@ -1,19 +1,26 @@
-Threads=4 | Built M=15 table (mod 250000000000000): 1364604 residues in 0.510s
-Self-test PASSED (isqrt exact + D=1..37 found k=2236081408416666) in 0.022s
-D=38 (k<1.00e19) leaves=13122 fast=467226 full=3741 dt=0.003s elapsed=0.536s
-D=39 (k<3.16e19) leaves=39366 fast=443023 full=3551 dt=0.008s elapsed=0.545s
-D=40 (k<1.00e20) leaves=39366 fast=1402427 full=11340 dt=0.011s elapsed=0.557s
-D=41 (k<3.16e20) leaves=118098 fast=1331414 full=10875 dt=0.025s elapsed=0.583s
-D=42 (k<1.00e21) leaves=118098 fast=4207687 full=33658 dt=0.028s elapsed=0.612s
-D=43 (k<3.16e21) leaves=354294 fast=3990829 full=32257 dt=0.050s elapsed=0.663s
-D=44 (k<1.00e22) leaves=354294 fast=12626941 full=102512 dt=0.072s elapsed=0.736s
-D=45 (k<3.16e22) leaves=1062882 fast=11977870 full=97282 dt=0.145s elapsed=0.882s
-D=46 (k<1.00e23) leaves=1062882 fast=37878203 full=306447 dt=0.218s elapsed=1.101s
-D=47 (k<3.16e23) leaves=3188646 fast=35932223 full=290248 dt=0.460s elapsed=1.562s
-D=48 (k<1.00e24) leaves=3188646 fast=113598604 full=919554 dt=0.724s elapsed=2.288s
-D=49 (k<3.16e24) leaves=9565938 fast=107788526 full=875779 dt=1.349s elapsed=3.638s
-D=50 (k<1.00e25) leaves=9565938 fast=340856263 full=2759488 dt=1.903s elapsed=5.541s
-D=51 (k<3.16e25) leaves=28697814 fast=323383132 full=2619600 dt=3.948s elapsed=9.490s
-Stopping before D=52 (estimated ~10.3s, would exceed 10.0s budget).
+>solver 300
+Threads=4 | Built M=15 table (mod 250000000000000): 1364604 residues in 0.572s
+Self-test PASSED (isqrt exact + D=1..37 found k=2236081408416666) in 0.035s
+D=38 (k<1.00e19) leaves=13122 fast=467226 full=3741 dt=0.005s elapsed=0.612s
+D=39 (k<3.16e19) leaves=39366 fast=443023 full=3551 dt=0.007s elapsed=0.621s
+D=40 (k<1.00e20) leaves=39366 fast=1402427 full=11340 dt=0.009s elapsed=0.630s
+D=41 (k<3.16e20) leaves=118098 fast=1331414 full=10875 dt=0.021s elapsed=0.653s
+D=42 (k<1.00e21) leaves=118098 fast=4207687 full=33658 dt=0.026s elapsed=0.680s
+D=43 (k<3.16e21) leaves=354294 fast=3990829 full=32257 dt=0.057s elapsed=0.740s
+D=44 (k<1.00e22) leaves=354294 fast=12626941 full=102512 dt=0.077s elapsed=0.818s
+D=45 (k<3.16e22) leaves=1062882 fast=11977870 full=97282 dt=0.168s elapsed=0.987s
+D=46 (k<1.00e23) leaves=1062882 fast=37878203 full=306447 dt=0.278s elapsed=1.267s
+D=47 (k<3.16e23) leaves=3188646 fast=35932223 full=290248 dt=0.542s elapsed=1.811s
+D=48 (k<1.00e24) leaves=3188646 fast=113598604 full=919554 dt=0.775s elapsed=2.587s
+D=49 (k<3.16e24) leaves=9565938 fast=107788526 full=875779 dt=2.025s elapsed=4.613s
+D=50 (k<1.00e25) leaves=9565938 fast=340856263 full=2759488 dt=2.839s elapsed=7.455s
+D=51 (k<3.16e25) leaves=28697814 fast=323383132 full=2619600 dt=3.958s elapsed=11.415s
+D=52 (k<1.00e26) leaves=28697814 fast=1022650606 full=8282133 dt=5.865s elapsed=17.281s
+D=53 (k<3.16e26) leaves=86093442 fast=970124538 full=7857988 dt=11.971s elapsed=29.253s
+D=54 (k<1.00e27) leaves=86093442 fast=3067805139 full=24837535 dt=17.321s elapsed=46.575s
+D=55 (k<3.16e27) leaves=258280326 fast=2910309933 full=23568308 dt=37.975s elapsed=84.552s
+D=56 (k<1.00e28) leaves=258280326 fast=9203365675 full=74545674 dt=63.455s elapsed=148.009s
+D=57 (k<3.16e28) leaves=774840978 fast=8731035466 full=70713003 dt=126.790s elapsed=274.802s
+Stopping before D=58 (estimated ~329.7s, would exceed 300.0s budget).
 
-Completed exhaustive check through D=51 (all k < 3.16227766e25).
+Completed exhaustive check through D=57 (all k < 3.16227766e28).
