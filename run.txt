@@ -1,0 +1,8 @@
+Built M=12 suffix table: 202448 residues in 0.073s
+D=38 (k<=~1.00e19) nodes=531440 leaf_checks=468993 elapsed=0.255s
+D=39 (k<=~3.16e19) nodes=531440 leaf_checks=1480183 elapsed=0.775s
+D=40 (k<=~1.00e20) nodes=1594322 leaf_checks=1403328 elapsed=1.964s
+D=41 (k<=~3.16e20) nodes=1594322 leaf_checks=4442095 elapsed=3.613s
+D=42 (k<=~1.00e21) nodes=4782968 leaf_checks=4212707 elapsed=7.665s
+D=43 (k<=~3.16e21) nodes=4782968 leaf_checks=13322144 elapsed=13.646s
+D=44 (k<=~1.00e22) nodes=14348906 leaf_checks=12643654 elapsed=29.675s
