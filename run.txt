@@ -1,8 +1,19 @@
-Built M=12 suffix table: 202448 residues in 0.073s
-D=38 (k<=~1.00e19) nodes=531440 leaf_checks=468993 elapsed=0.255s
-D=39 (k<=~3.16e19) nodes=531440 leaf_checks=1480183 elapsed=0.775s
-D=40 (k<=~1.00e20) nodes=1594322 leaf_checks=1403328 elapsed=1.964s
-D=41 (k<=~3.16e20) nodes=1594322 leaf_checks=4442095 elapsed=3.613s
-D=42 (k<=~1.00e21) nodes=4782968 leaf_checks=4212707 elapsed=7.665s
-D=43 (k<=~3.16e21) nodes=4782968 leaf_checks=13322144 elapsed=13.646s
-D=44 (k<=~1.00e22) nodes=14348906 leaf_checks=12643654 elapsed=29.675s
+Threads=4 | Built M=15 table (mod 250000000000000): 1364604 residues in 0.510s
+Self-test PASSED (isqrt exact + D=1..37 found k=2236081408416666) in 0.022s
+D=38 (k<1.00e19) leaves=13122 fast=467226 full=3741 dt=0.003s elapsed=0.536s
+D=39 (k<3.16e19) leaves=39366 fast=443023 full=3551 dt=0.008s elapsed=0.545s
+D=40 (k<1.00e20) leaves=39366 fast=1402427 full=11340 dt=0.011s elapsed=0.557s
+D=41 (k<3.16e20) leaves=118098 fast=1331414 full=10875 dt=0.025s elapsed=0.583s
+D=42 (k<1.00e21) leaves=118098 fast=4207687 full=33658 dt=0.028s elapsed=0.612s
+D=43 (k<3.16e21) leaves=354294 fast=3990829 full=32257 dt=0.050s elapsed=0.663s
+D=44 (k<1.00e22) leaves=354294 fast=12626941 full=102512 dt=0.072s elapsed=0.736s
+D=45 (k<3.16e22) leaves=1062882 fast=11977870 full=97282 dt=0.145s elapsed=0.882s
+D=46 (k<1.00e23) leaves=1062882 fast=37878203 full=306447 dt=0.218s elapsed=1.101s
+D=47 (k<3.16e23) leaves=3188646 fast=35932223 full=290248 dt=0.460s elapsed=1.562s
+D=48 (k<1.00e24) leaves=3188646 fast=113598604 full=919554 dt=0.724s elapsed=2.288s
+D=49 (k<3.16e24) leaves=9565938 fast=107788526 full=875779 dt=1.349s elapsed=3.638s
+D=50 (k<1.00e25) leaves=9565938 fast=340856263 full=2759488 dt=1.903s elapsed=5.541s
+D=51 (k<3.16e25) leaves=28697814 fast=323383132 full=2619600 dt=3.948s elapsed=9.490s
+Stopping before D=52 (estimated ~10.3s, would exceed 10.0s budget).
+
+Completed exhaustive check through D=51 (all k < 3.16227766e25).

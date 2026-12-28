@@ -1,7 +1,7 @@
 # Compile and run
 
 ```bash
-g++ -O3 -march=native -DNDEBUG solver.cpp -o solver.exe
+g++ -O3 -march=native -mno-avx -DNDEBUG -pthread solver.cpp -o solver.exe
 ```
 
 ```bash
